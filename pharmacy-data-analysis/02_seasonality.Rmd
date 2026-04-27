@@ -1,0 +1,309 @@
+---
+title: "약국 매출 계절성 분석 & 수요 예측"
+subtitle: "시계열 분해 · ARIMA · 경제학적 해석"
+author: "통계학·약학 복수전공"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: show
+    fig_width: 9
+    fig_height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=FALSE, message=FALSE, dpi=150)
+pkgs <- c("tidyverse","forecast","scales","knitr","kableExtra","ggplot2")
+invisible(lapply(pkgs, function(p) {
+  if (!requireNamespace(p, quietly=TRUE)) install.packages(p)
+  library(p, character.only=TRUE)
+}))
+set.seed(2024)
+```
+
+---
+
+## 1. 분석 배경
+
+약국 매출은 강한 **계절성**을 가집니다.  
+감기·독감 시즌(11–2월), 알레르기 시즌(3–5월),  
+소화기 질환 성수기(여름) 등 패턴이 반복됩니다.
+
+이 패턴을 **미리** 파악하면:
+
+- 재고 과잉/부족을 줄여 **비용 절감**
+- 성수기 전 선행 발주로 **매출 기회 극대화**
+- 비수기 전략 수립으로 **매출 평탄화**
+
+> 경제학적으로 이는 **수요 예측(demand forecasting)** 문제입니다.
+
+---
+
+## 2. 월별 매출 데이터 생성
+
+실제 약국 POS 데이터 구조를 재현합니다.  
+(실제 분석 시 약국 POS 시스템 내보내기 파일로 대체)
+
+```{r data-gen}
+months     <- seq(as.Date("2020-01-01"),
+                  as.Date("2023-12-01"), by="month")
+n          <- length(months)
+month_num  <- as.integer(format(months, "%m"))
+
+# 계절성 구성요소
+seasonality <- case_when(
+  month_num %in% c(12, 1, 2) ~ 1.35,   # 독감 시즌
+  month_num %in% c(3, 4, 5)  ~ 1.15,   # 알레르기·환절기
+  month_num %in% c(6, 7, 8)  ~ 0.95,   # 여름 소화기
+  month_num %in% c(9, 10)    ~ 1.00,   # 평시
+  month_num == 11             ~ 1.10    # 독감 시즌 진입
+)
+
+# 추세 (연간 약 3% 성장)
+trend <- 1 + (seq_along(months) - 1) * 0.003
+
+# COVID-19 충격 (2020년 3–5월)
+covid_shock <- ifelse(months >= "2020-03-01" &
+                      months <= "2020-05-01", 0.72, 1)
+
+# 월 매출 (만원)
+revenue <- round(
+  3200 * seasonality * trend * covid_shock *
+    rnorm(n, mean=1, sd=0.04)
+)
+
+sales_df <- data.frame(
+  date     = months,
+  month    = month_num,
+  year     = as.integer(format(months, "%Y")),
+  revenue  = revenue
+)
+
+kable(head(sales_df, 6),
+      caption="표 1. 월별 매출 데이터 구조 (단위: 만원)",
+      align="c", format.args=list(big.mark=",")) %>%
+  kable_styling(bootstrap_options=c("striped","hover","condensed"),
+                full_width=FALSE)
+```
+
+---
+
+## 3. 매출 추세 & 계절성 시각화
+
+```{r trend-plot, fig.cap="그림 1. 월별 매출 추이 (2020–2023)"}
+ggplot(sales_df, aes(x=date, y=revenue)) +
+  geom_line(colour="#185FA5", linewidth=0.9) +
+  geom_smooth(method="loess", span=0.3,
+              colour="#D85A30", linewidth=0.7,
+              se=TRUE, fill="#FAECE7", alpha=0.4) +
+  # COVID 충격 표시
+  annotate("rect",
+           xmin=as.Date("2020-03-01"),
+           xmax=as.Date("2020-05-01"),
+           ymin=-Inf, ymax=Inf,
+           fill="#E24B4A", alpha=0.08) +
+  annotate("text", x=as.Date("2020-04-01"),
+           y=max(sales_df$revenue) * 0.97,
+           label="COVID-19\n충격", size=3,
+           colour="#A32D2D") +
+  scale_y_continuous(labels=comma_format(suffix="만")) +
+  scale_x_date(date_labels="%Y-%m", date_breaks="6 months") +
+  labs(
+    title   = "약국 월별 매출 추이",
+    x       = NULL, y = "매출 (만원)",
+    caption = "오렌지 선: LOESS 추세선 / 음영: COVID-19 충격 구간"
+  ) +
+  theme_classic(base_size=12) +
+  theme(
+    axis.text.x  = element_text(angle=30, hjust=1),
+    plot.caption = element_text(colour="grey50", size=9)
+  )
+```
+
+---
+
+## 4. 시계열 분해 (STL)
+
+매출을 **추세 + 계절성 + 잔차**로 분해합니다.
+
+```{r stl-decomp, fig.cap="그림 2. STL 시계열 분해"}
+ts_data <- ts(sales_df$revenue, start=c(2020,1), frequency=12)
+stl_fit <- stl(ts_data, s.window="periodic")
+
+# ggplot 형태로 변환
+stl_df <- data.frame(
+  date      = months,
+  observed  = as.numeric(ts_data),
+  trend     = as.numeric(stl_fit$time.series[,"trend"]),
+  seasonal  = as.numeric(stl_fit$time.series[,"seasonal"]),
+  remainder = as.numeric(stl_fit$time.series[,"remainder"])
+) %>%
+  pivot_longer(-date, names_to="component", values_to="value") %>%
+  mutate(component = factor(component,
+                             levels=c("observed","trend",
+                                      "seasonal","remainder"),
+                             labels=c("원계열","추세","계절성","잔차")))
+
+ggplot(stl_df, aes(x=date, y=value)) +
+  geom_line(colour="#185FA5", linewidth=0.7) +
+  facet_wrap(~component, ncol=1, scales="free_y") +
+  scale_x_date(date_labels="%Y-%m", date_breaks="6 months") +
+  scale_y_continuous(labels=comma_format()) +
+  labs(x=NULL, y=NULL,
+       caption="STL: Seasonal-Trend decomposition using Loess") +
+  theme_classic(base_size=11) +
+  theme(
+    strip.background = element_rect(fill="#E6F1FB", colour=NA),
+    strip.text       = element_text(colour="#0C447C", size=10, face="bold"),
+    axis.text.x      = element_text(angle=30, hjust=1, size=8),
+    plot.caption     = element_text(colour="grey50", size=9)
+  )
+```
+
+---
+
+## 5. 월별 계절 지수 (경영 활용)
+
+```{r seasonal-index, fig.cap="그림 3. 월별 계절 지수 — 발주·인력 계획 기준선"}
+seasonal_idx <- sales_df %>%
+  group_by(month) %>%
+  summarise(mean_rev = mean(revenue), .groups="drop") %>%
+  mutate(
+    index      = mean_rev / mean(mean_rev),
+    month_name = factor(month.abb[month], levels=month.abb),
+    flag       = case_when(
+      index >= 1.20 ~ "성수기",
+      index <= 0.90 ~ "비수기",
+      TRUE          ~ "평시"
+    )
+  )
+
+ggplot(seasonal_idx, aes(x=month_name, y=index, fill=flag)) +
+  geom_col(width=0.68) +
+  geom_hline(yintercept=1, linetype="dashed",
+             colour="grey50", linewidth=0.5) +
+  geom_text(aes(label=sprintf("%.2f", index)),
+            vjust=-0.4, size=3.5,
+            colour="grey30") +
+  scale_fill_manual(values=c("성수기"="#185FA5",
+                              "비수기"="#B4B2A9",
+                              "평시"  ="#85B7EB")) +
+  scale_y_continuous(limits=c(0, 1.55)) +
+  labs(
+    title   = "월별 계절 지수",
+    x       = NULL, y = "계절 지수 (1.0 = 연평균)",
+    fill    = NULL,
+    caption = "계절 지수 > 1.2: 선행 발주 필요 / < 0.9: 비용 절감 전략 가동"
+  ) +
+  theme_classic(base_size=12) +
+  theme(legend.position="top",
+        plot.caption=element_text(colour="grey50", size=9))
+```
+
+---
+
+## 6. ARIMA 모형 기반 매출 예측
+
+```{r arima-forecast, fig.cap="그림 4. 향후 12개월 매출 예측 (ARIMA)"}
+# 자동 ARIMA 모형 선택
+arima_fit  <- auto.arima(ts_data, seasonal=TRUE,
+                          stepwise=FALSE, approximation=FALSE)
+forecast_12 <- forecast(arima_fit, h=12)
+
+# 예측 데이터프레임
+future_dates <- seq(as.Date("2024-01-01"),
+                    by="month", length.out=12)
+fc_df <- data.frame(
+  date  = future_dates,
+  mean  = as.numeric(forecast_12$mean),
+  lo80  = as.numeric(forecast_12$lower[,1]),
+  hi80  = as.numeric(forecast_12$upper[,1]),
+  lo95  = as.numeric(forecast_12$lower[,2]),
+  hi95  = as.numeric(forecast_12$upper[,2])
+)
+
+ggplot() +
+  # 95% CI
+  geom_ribbon(data=fc_df,
+              aes(x=date, ymin=lo95, ymax=hi95),
+              fill="#B5D4F4", alpha=0.4) +
+  # 80% CI
+  geom_ribbon(data=fc_df,
+              aes(x=date, ymin=lo80, ymax=hi80),
+              fill="#378ADD", alpha=0.3) +
+  # 실제 데이터
+  geom_line(data=sales_df %>% filter(year >= 2022),
+            aes(x=date, y=revenue),
+            colour="#185FA5", linewidth=0.9) +
+  # 예측값
+  geom_line(data=fc_df,
+            aes(x=date, y=mean),
+            colour="#D85A30", linewidth=1, linetype="dashed") +
+  geom_point(data=fc_df,
+             aes(x=date, y=mean),
+             colour="#D85A30", size=2.5) +
+  scale_y_continuous(labels=comma_format(suffix="만")) +
+  scale_x_date(date_labels="%Y-%m", date_breaks="3 months") +
+  labs(
+    title   = "향후 12개월 매출 예측 (ARIMA)",
+    x       = NULL, y = "매출 (만원)",
+    caption = "파란 음영: 80% / 95% 예측 구간 | 주황 점선: 예측값"
+  ) +
+  theme_classic(base_size=12) +
+  theme(axis.text.x=element_text(angle=30, hjust=1),
+        plot.caption=element_text(colour="grey50", size=9))
+```
+
+```{r arima-summary}
+# 예측 요약표
+fc_summary <- fc_df %>%
+  mutate(
+    month     = format(date, "%Y년 %m월"),
+    mean_fmt  = comma(round(mean)),
+    range_fmt = sprintf("%s – %s", comma(round(lo95)), comma(round(hi95)))
+  ) %>%
+  select(월=month, `예측 매출(만원)`=mean_fmt, `95% 예측구간`=range_fmt)
+
+kable(fc_summary,
+      caption="표 2. 2024년 월별 매출 예측",
+      align="c") %>%
+  kable_styling(bootstrap_options=c("striped","hover","condensed"),
+                full_width=FALSE) %>%
+  row_spec(c(1,2,12), background="#E6F1FB")
+```
+
+---
+
+## 7. 경영 시사점 요약
+
+```{r summary-table}
+summary_tbl <- data.frame(
+  시기       = c("11월 – 2월", "3월 – 5월", "6월 – 8월", "9월 – 10월"),
+  계절지수   = c("1.25 – 1.35", "1.10 – 1.20", "0.90 – 0.95", "0.95 – 1.05"),
+  주요질환   = c("독감·감기·한랭질환", "알레르기·비염·피부",
+                 "소화기·냉방병·자외선", "환절기 호흡기"),
+  재고전략   = c("감기약·해열제 선행 발주\n(전월 대비 +30%)",
+                 "항히스타민·비염약 확보\n(2월 중 선행 발주)",
+                 "소화제·지사제 증량\n냉방 관련 품목 확보",
+                 "평시 수준 유지\n다음 성수기 준비 시작"),
+  마케팅     = c("독감 예방접종 안내\n복약상담 서비스 강화",
+                 "알레르기 예방 정보\n봄철 건강 캠페인",
+                 "여름 건강 패키지\n자외선 차단 제품 전면 배치",
+                 "환절기 면역 관리\n건강기능식품 프로모션")
+)
+
+kable(summary_tbl,
+      caption="표 3. 계절별 약국 경영 전략",
+      align="l") %>%
+  kable_styling(bootstrap_options=c("striped","hover"),
+                full_width=TRUE) %>%
+  column_spec(1, bold=TRUE, width="10em") %>%
+  row_spec(0, bold=TRUE, background="#E6F1FB", color="#0C447C")
+```
+
+---
+
+*본 분석은 시뮬레이션 데이터 기반 포트폴리오입니다.  
+실제 약국 POS 데이터 적용 시 동일한 파이프라인을 사용할 수 있습니다.*
